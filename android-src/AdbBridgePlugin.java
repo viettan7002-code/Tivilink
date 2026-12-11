@@ -64,8 +64,8 @@ public class AdbBridgePlugin extends Plugin {
 
                 JSObject ret = new JSObject();
                 ret.put("connected", true);
-                ret.put("model", modelRes.getOutput() != null ? modelRes.getOutput().trim() : "Android TV");
-                ret.put("resolution", sizeRes.getOutput() != null ? sizeRes.getOutput().trim() : "1920x1080");
+                ret.put("model", modelRes.getAllOutput().trim().isEmpty() ? "Android TV" : modelRes.getAllOutput().trim());
+                ret.put("resolution", sizeRes.getAllOutput().trim().isEmpty() ? "1920x1080" : sizeRes.getAllOutput().trim());
                 call.resolve(ret);
             } catch (Exception e) {
                 activeDadb = null;
@@ -94,7 +94,7 @@ public class AdbBridgePlugin extends Plugin {
                 JSObject ret = new JSObject();
                 ret.put("ok", res.getExitCode() == 0);
                 ret.put("exitCode", res.getExitCode());
-                ret.put("output", res.getOutput() != null ? res.getOutput().trim() : "");
+                ret.put("output", res.getAllOutput().trim());
                 call.resolve(ret);
             } catch (Exception e) {
                 activeDadb = null;
