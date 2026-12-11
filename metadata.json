@@ -1,0 +1,6 @@
+{
+  "name": "TiviLink — Quản lý & Điều khiển Tivi bằng Giọng nói",
+  "description": "Ứng dụng quản lý Android TV dễ kết nối, hỗ trợ điều khiển bằng giọng nói tiếng Việt, quản lý ứng dụng, cài đặt APK và chụp màn hình.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
