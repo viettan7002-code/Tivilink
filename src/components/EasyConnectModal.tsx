@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import {
+  AlertCircle,
   CheckCircle2,
   Loader2,
   Radar,
@@ -7,11 +8,12 @@ import {
   Tv,
   Wifi,
 } from "lucide-react";
+import { TV_LIVING_ROOM_GUIDE_IMG } from "../data/defaultTvProfiles";
 import {
-  DISCOVERABLE_LAN_TVS,
-  TV_LIVING_ROOM_GUIDE_IMG,
-} from "../data/defaultTvProfiles";
-import { connectTvBridge, isNativeAndroidApk } from "../utils/nativeAdb";
+  connectTvBridge,
+  isNativeAndroidApk,
+  scanLanBridge,
+} from "../utils/nativeAdb";
 
 interface EasyConnectViewProps {
   adbAvailableOnServer: boolean;
@@ -26,108 +28,115 @@ interface EasyConnectViewProps {
   }) => void;
 }
 
-type ConnectMethod = "scan" | "pair6" | "manual";
+type ConnectMethod = "scan" | "manual";
 
 export const EasyConnectView: React.FC<EasyConnectViewProps> = ({
   adbAvailableOnServer,
   onConnectTv,
 }) => {
-  const [method, setMethod] = useState<ConnectMethod>("scan");
+  const isApk = isNativeAndroidApk();
+  const [method, setMethod] = useState<ConnectMethod>(isApk ? "scan" : "manual");
   const [isScanning, setIsScanning] = useState(false);
-  const [foundTvs, setFoundTvs] = useState(DISCOVERABLE_LAN_TVS);
+  const [scannedIps, setScannedIps] = useState<string[]>([]);
+  const [scanSubnet, setScanSubnet] = useState<string>("");
+  const [hasScanned, setHasScanned] = useState(false);
 
-  const [ip, setIp] = useState("192.168.1.50");
+  const [ip, setIp] = useState("");
   const [port, setPort] = useState("5555");
-  const [pairingPort, setPairingPort] = useState("37421");
-  const [pairingCode, setPairingCode] = useState("");
-  const [customName, setCustomName] = useState("Tivi Gia Đình");
+  const [customName, setCustomName] = useState("");
   const [isConnecting, setIsConnecting] = useState(false);
+  const [connectingIp, setConnectingIp] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{
     kind: "info" | "success" | "error";
     text: string;
   } | null>(null);
 
-  const handleScanWifi = () => {
+  const handleScanWifi = async () => {
     setIsScanning(true);
     setFeedback(null);
-    window.setTimeout(() => {
-      setFoundTvs(DISCOVERABLE_LAN_TVS);
-      setIsScanning(false);
+    setHasScanned(false);
+
+    const res = await scanLanBridge(Number(port) || 5555);
+    setIsScanning(false);
+    setHasScanned(true);
+    setScannedIps(res.ips);
+    setScanSubnet(res.subnet || "");
+
+    if (res.error) {
+      setFeedback({ kind: "error", text: res.error });
+    } else if (!res.supported) {
+      setFeedback({
+        kind: "info",
+        text: "Trình duyệt web không thể quét mạng Wi-Fi nội bộ. Hãy sử dụng bản APK trên điện thoại cùng Wi-Fi với Tivi.",
+      });
+    } else if (res.ips.length === 0) {
+      setFeedback({
+        kind: "info",
+        text: `Đã quét ${res.subnet || "mạng Wi-Fi"} nhưng chưa thấy Tivi nào mở cổng ${Number(port) || 5555}. Hãy kiểm tra Gỡ lỗi qua mạng trên Tivi hoặc nhập IP thủ công.`,
+      });
+    } else {
       setFeedback({
         kind: "success",
-        text: `Đã quét xong mạng Wi-Fi và tìm thấy ${DISCOVERABLE_LAN_TVS.length} Tivi sẵn sàng ghép nối.`,
+        text: `Tìm thấy ${res.ips.length} thiết bị đang mở cổng ADB trên mạng ${res.subnet || "Wi-Fi"}. Bấm "Kết nối" và xác nhận trên màn hình Tivi.`,
       });
-    }, 850);
+    }
   };
 
-  const handleManualOrPairConnect = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const connectByIp = async (targetIp: string, targetPort: number, labelName?: string) => {
     setIsConnecting(true);
-    setFeedback(null);
+    setConnectingIp(targetIp);
+    setFeedback({
+      kind: "info",
+      text: `Đang kết nối tới ${targetIp}:${targetPort}... Nếu Tivi hiện hộp thoại "Cho phép gỡ lỗi USB", hãy bấm Cho phép trên Tivi.`,
+    });
 
     try {
       const data = await connectTvBridge({
-        ip: ip.trim(),
-        port: Number(port) || 5555,
-        ...(method === "pair6"
-          ? {
-              pairingPort: Number(pairingPort) || 37421,
-              pairingCode: pairingCode.trim(),
-            }
-          : {}),
+        ip: targetIp,
+        port: targetPort,
       });
 
-      if (data.error) {
+      if (!data.connected) {
         setFeedback({
           kind: "error",
-          text: data.error,
+          text:
+            data.error ||
+            `Không thể kết nối tới ${targetIp}:${targetPort}. Kiểm tra lại IP và mục Gỡ lỗi ADB trên Tivi.`,
         });
-        setIsConnecting(false);
         return;
       }
 
-      if (data.connected) {
-        const isApk = data.mode === "native_apk";
-        setFeedback({
-          kind: "success",
-          text:
-            data.message ||
-            `Đã ghép nối thành công Tivi thật qua ADB tại ${ip}:${port}.`,
-        });
-        onConnectTv({
-          name: customName.trim() || data.model || `Tivi ${ip}`,
-          brand: "Android TV",
-          ip: ip.trim(),
-          port: Number(port) || 5555,
-          androidVersion: "Android TV",
-          resolution: data.resolution || "3840 × 2160 (4K 60Hz)",
-          connectionType: isApk ? "native_apk" : "local_adb",
-        });
-      } else {
-        setFeedback({
-          kind: "info",
-          text:
-            data.message ||
-            "Đã thêm Tivi vào không gian điều khiển trực quan.",
-        });
-        onConnectTv({
-          name: customName.trim() || `Tivi ${ip}`,
-          brand: "Android TV",
-          ip: ip.trim(),
-          port: Number(port) || 5555,
-          androidVersion: "Android TV 12",
-          resolution: "3840 × 2160 (4K 60Hz)",
-          connectionType: "studio",
-        });
-      }
+      setFeedback({
+        kind: "success",
+        text:
+          data.message ||
+          `Đã kết nối thành công tới ${data.model || targetIp}.`,
+      });
+
+      onConnectTv({
+        name: labelName?.trim() || data.model || `Tivi ${targetIp}`,
+        brand: data.brand || "Android TV",
+        ip: targetIp,
+        port: targetPort,
+        androidVersion: data.androidVersion || "Android TV",
+        resolution: data.resolution || "1920x1080",
+        connectionType: data.mode === "native_apk" ? "native_apk" : "local_adb",
+      });
     } catch {
       setFeedback({
         kind: "error",
-        text: "Lỗi mạng khi kiểm tra kết nối tới máy chủ.",
+        text: "Lỗi khi kết nối tới Tivi.",
       });
     } finally {
       setIsConnecting(false);
+      setConnectingIp(null);
     }
+  };
+
+  const handleManualSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!ip.trim()) return;
+    await connectByIp(ip.trim(), Number(port) || 5555, customName);
   };
 
   return (
@@ -136,18 +145,17 @@ export const EasyConnectView: React.FC<EasyConnectViewProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="text-lg font-semibold text-slate-900">
-              Kết nối Tivi dễ dàng trong 30 giây
+              Kết nối Tivi thật trong mạng Wi-Fi
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              {isNativeAndroidApk()
-                ? "Đang chạy trên ứng dụng Android APK — sẵn sàng kết nối thẳng tới Tivi cùng mạng Wi-Fi."
+              {isApk
+                ? "Điện thoại và Tivi cần chung một mạng Wi-Fi và Tivi đã bật Gỡ lỗi ADB."
                 : adbAvailableOnServer
-                ? "Máy chủ đang chạy cùng mạng nội bộ và đã sẵn sàng cầu nối ADB trực tiếp."
-                : "Hỗ trợ quét Wi-Fi 1 chạm, ghép nối mã 6 số Android 11+ và đóng gói APK Android."}
+                ? "Máy chủ nội bộ sẵn sàng kết nối trực tiếp tới Tivi trong mạng LAN."
+                : "Để điều khiển Tivi thật ở nhà, hãy dùng bản APK cài trên điện thoại cùng Wi-Fi với Tivi."}
             </p>
           </div>
 
-          {/* Method Switcher */}
           <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
             <button
               type="button"
@@ -161,21 +169,7 @@ export const EasyConnectView: React.FC<EasyConnectViewProps> = ({
                   : "text-slate-600 hover:text-slate-900"
               }`}
             >
-              Quét nhanh Wi-Fi
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setMethod("pair6");
-                setFeedback(null);
-              }}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
-                method === "pair6"
-                  ? "bg-white text-slate-900 shadow-xs"
-                  : "text-slate-600 hover:text-slate-900"
-              }`}
-            >
-              Mã ghép nối 6 số
+              Quét Wi-Fi tìm Tivi
             </button>
             <button
               type="button"
@@ -204,12 +198,16 @@ export const EasyConnectView: React.FC<EasyConnectViewProps> = ({
                 : "bg-blue-50 border-blue-200 text-blue-800"
             }`}
           >
-            <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+            {feedback.kind === "error" ? (
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+            ) : (
+              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+            )}
             <span>{feedback.text}</span>
           </div>
         )}
 
-        {/* Tab 1: Auto LAN Scan */}
+        {/* Real LAN Scanner */}
         {method === "scan" && (
           <div className="space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3 bg-slate-50 border border-slate-200 rounded-xl p-4">
@@ -217,18 +215,18 @@ export const EasyConnectView: React.FC<EasyConnectViewProps> = ({
                 <Wifi className="w-5 h-5 text-blue-600 shrink-0" />
                 <div>
                   <p className="text-sm font-medium text-slate-900">
-                    Tự động dò Tivi trong cùng mạng Wi-Fi
+                    Quét thiết bị đang mở cổng ADB ({port || "5555"}) trong Wi-Fi
                   </p>
                   <p className="text-xs text-slate-500">
-                    Không cần nhớ địa chỉ IP hay gõ lệnh dòng phức tạp như ADB
-                    truyền thống
+                    Chỉ hiển thị các thiết bị thật đang phản hồi trong mạng nội bộ
+                    của bạn
                   </p>
                 </div>
               </div>
               <button
                 type="button"
-                onClick={handleScanWifi}
-                disabled={isScanning}
+                onClick={() => void handleScanWifi()}
+                disabled={isScanning || isConnecting}
                 className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium bg-slate-900 hover:bg-slate-800 text-white rounded-lg transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap"
               >
                 {isScanning ? (
@@ -236,93 +234,70 @@ export const EasyConnectView: React.FC<EasyConnectViewProps> = ({
                 ) : (
                   <Radar className="w-3.5 h-3.5" />
                 )}
-                <span>{isScanning ? "Đang quét mạng..." : "Quét lại Wi-Fi"}</span>
+                <span>{isScanning ? "Đang quét mạng..." : "Quét Wi-Fi ngay"}</span>
               </button>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-              {foundTvs.map((tv) => (
-                <div
-                  key={tv.ip}
-                  className="border border-slate-200 rounded-xl p-4 flex flex-col justify-between gap-4 hover:border-slate-300 transition-colors"
-                >
-                  <div>
-                    <div className="flex items-center justify-between gap-2">
-                      <Tv className="w-4 h-4 text-slate-700" />
-                      <span className="text-xs font-mono tabular-nums text-slate-500">
-                        {tv.ip}:{tv.port}
-                      </span>
-                    </div>
-                    <h3 className="text-sm font-semibold text-slate-900 mt-2.5">
-                      {tv.name}
-                    </h3>
-                    <p className="text-xs text-slate-500 mt-0.5">
-                      {tv.brand} · {tv.androidVersion}
-                    </p>
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      if (isNativeAndroidApk()) {
-                        const res = await connectTvBridge({
-                          ip: tv.ip,
-                          port: tv.port,
-                        });
-                        if (res.connected) {
-                          onConnectTv({
-                            ...tv,
-                            connectionType: "native_apk",
-                          });
-                          return;
-                        }
-                        setFeedback({
-                          kind: "error",
-                          text:
-                            res.error ||
-                            `Không tìm thấy Tivi tại ${tv.ip}:${tv.port}.`,
-                        });
-                        return;
-                      }
-                      onConnectTv({
-                        ...tv,
-                        connectionType: adbAvailableOnServer
-                          ? "local_adb"
-                          : "studio",
-                      });
-                    }}
-                    className="w-full py-2 px-3 text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white rounded-lg transition-colors cursor-pointer"
+            {hasScanned && scannedIps.length > 0 && (
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                {scannedIps.map((foundIp) => (
+                  <div
+                    key={foundIp}
+                    className="border border-slate-200 rounded-xl p-4 flex flex-col justify-between gap-4"
                   >
-                    Kết nối ngay
-                  </button>
-                </div>
-              ))}
-            </div>
+                    <div>
+                      <div className="flex items-center justify-between gap-2">
+                        <Tv className="w-4 h-4 text-slate-700" />
+                        <span className="text-xs font-mono tabular-nums text-slate-500">
+                          {foundIp}:{Number(port) || 5555}
+                        </span>
+                      </div>
+                      <h3 className="text-sm font-semibold text-slate-900 mt-2.5">
+                        Thiết bị Android TV
+                      </h3>
+                      <p className="text-xs text-slate-500 mt-0.5">
+                        Mạng {scanSubnet || "Wi-Fi nội bộ"}
+                      </p>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={isConnecting}
+                      onClick={() =>
+                        void connectByIp(foundIp, Number(port) || 5555)
+                      }
+                      className="w-full py-2 px-3 text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      {connectingIp === foundIp
+                        ? "Đang kết nối..."
+                        : "Kết nối ngay"}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {hasScanned && scannedIps.length === 0 && !isScanning && (
+              <div className="py-8 text-center border border-dashed border-slate-200 rounded-xl">
+                <p className="text-sm font-medium text-slate-700">
+                  Chưa tìm thấy thiết bị mở cổng {Number(port) || 5555}
+                </p>
+                <p className="text-xs text-slate-500 mt-1 max-w-md mx-auto">
+                  Nếu Tivi nhà bạn dùng cổng khác hoặc chưa hiện khi quét, hãy
+                  chuyển sang mục <strong>Nhập IP trực tiếp</strong> và điền IP
+                  xem trong phần Cài đặt mạng trên Tivi.
+                </p>
+              </div>
+            )}
           </div>
         )}
 
-        {/* Tab 2 & 3: 6-digit Pairing or Manual IP */}
-        {(method === "pair6" || method === "manual") && (
+        {/* Manual IP + Port Form */}
+        {method === "manual" && (
           <form
-            onSubmit={handleManualOrPairConnect}
-            className="grid grid-cols-1 sm:grid-cols-2 gap-4 bg-slate-50 border border-slate-200 rounded-xl p-4 sm:p-5"
+            onSubmit={(e) => void handleManualSubmit(e)}
+            className="grid grid-cols-1 sm:grid-cols-3 gap-4 bg-slate-50 border border-slate-200 rounded-xl p-4 sm:p-5"
           >
-            <div>
-              <label
-                htmlFor="tv-custom-name"
-                className="block text-xs font-medium text-slate-700 mb-1"
-              >
-                Tên gợi nhớ (ví dụ: Tivi Phòng Khách)
-              </label>
-              <input
-                id="tv-custom-name"
-                type="text"
-                value={customName}
-                onChange={(e) => setCustomName(e.target.value)}
-                className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
-              />
-            </div>
-
             <div>
               <label
                 htmlFor="tv-ip-input"
@@ -336,74 +311,49 @@ export const EasyConnectView: React.FC<EasyConnectViewProps> = ({
                 required
                 value={ip}
                 onChange={(e) => setIp(e.target.value)}
-                placeholder="192.168.1.45"
+                placeholder="192.168.1.xxx"
                 className="w-full px-3 py-2 text-sm font-mono tabular-nums bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
               />
             </div>
 
-            {method === "pair6" ? (
-              <>
-                <div>
-                  <label
-                    htmlFor="tv-pair-port"
-                    className="block text-xs font-medium text-slate-700 mb-1"
-                  >
-                    Cổng ghép nối (hiện trên màn hình Tivi)
-                  </label>
-                  <input
-                    id="tv-pair-port"
-                    type="text"
-                    required
-                    value={pairingPort}
-                    onChange={(e) => setPairingPort(e.target.value)}
-                    placeholder="37421"
-                    className="w-full px-3 py-2 text-sm font-mono tabular-nums bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
-                  />
-                </div>
-                <div>
-                  <label
-                    htmlFor="tv-pair-code"
-                    className="block text-xs font-medium text-slate-700 mb-1"
-                  >
-                    Mã ghép nối 6 chữ số
-                  </label>
-                  <input
-                    id="tv-pair-code"
-                    type="text"
-                    required
-                    maxLength={6}
-                    value={pairingCode}
-                    onChange={(e) =>
-                      setPairingCode(e.target.value.replace(/\D/g, ""))
-                    }
-                    placeholder="482910"
-                    className="w-full px-3 py-2 text-sm font-mono tabular-nums tracking-widest bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
-                  />
-                </div>
-              </>
-            ) : (
-              <div>
-                <label
-                  htmlFor="tv-port-input"
-                  className="block text-xs font-medium text-slate-700 mb-1"
-                >
-                  Cổng ADB (mặc định 5555)
-                </label>
-                <input
-                  id="tv-port-input"
-                  type="text"
-                  value={port}
-                  onChange={(e) => setPort(e.target.value)}
-                  placeholder="5555"
-                  className="w-full px-3 py-2 text-sm font-mono tabular-nums bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
-                />
-              </div>
-            )}
+            <div>
+              <label
+                htmlFor="tv-port-input"
+                className="block text-xs font-medium text-slate-700 mb-1"
+              >
+                Cổng ADB (mặc định 5555)
+              </label>
+              <input
+                id="tv-port-input"
+                type="text"
+                value={port}
+                onChange={(e) => setPort(e.target.value.replace(/\D/g, ""))}
+                placeholder="5555"
+                className="w-full px-3 py-2 text-sm font-mono tabular-nums bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+              />
+            </div>
 
-            <div className="sm:col-span-2 flex items-center justify-end gap-3 pt-1">
+            <div>
+              <label
+                htmlFor="tv-custom-name"
+                className="block text-xs font-medium text-slate-700 mb-1"
+              >
+                Tên gợi nhớ (tùy chọn)
+              </label>
+              <input
+                id="tv-custom-name"
+                type="text"
+                value={customName}
+                onChange={(e) => setCustomName(e.target.value)}
+                placeholder="Tivi Phòng Khách"
+                className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+              />
+            </div>
+
+            <div className="sm:col-span-3 flex items-center justify-end gap-3 pt-1">
               <button
                 type="submit"
-                disabled={isConnecting}
+                disabled={isConnecting || !ip.trim()}
                 className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-semibold bg-blue-600 hover:bg-blue-700 text-white rounded-lg transition-colors cursor-pointer disabled:opacity-50"
               >
                 {isConnecting ? (
@@ -412,9 +362,7 @@ export const EasyConnectView: React.FC<EasyConnectViewProps> = ({
                   <ShieldCheck className="w-4 h-4" />
                 )}
                 <span>
-                  {method === "pair6"
-                    ? "Ghép nối & Kết nối Tivi"
-                    : "Kết nối tới IP này"}
+                  {isConnecting ? "Đang kết nối tới Tivi..." : "Kết nối Tivi"}
                 </span>
               </button>
             </div>
@@ -466,12 +414,13 @@ export const EasyConnectView: React.FC<EasyConnectViewProps> = ({
               </span>
               <div>
                 <p className="font-medium text-slate-900">
-                  Bật Gỡ lỗi qua mạng (Network / Wireless Debugging)
+                  Bật Gỡ lỗi USB / Gỡ lỗi qua mạng (ADB)
                 </p>
                 <p className="text-xs text-slate-500 mt-0.5">
                   Quay lại <strong>Tùy chọn nhà phát triển</strong> và bật{" "}
                   <strong>Gỡ lỗi USB</strong> hoặc{" "}
-                  <strong>Gỡ lỗi không dây</strong>.
+                  <strong>Gỡ lỗi không dây</strong>. Xem IP của Tivi trong{" "}
+                  <strong>Cài đặt &gt; Mạng &amp; Internet</strong>.
                 </p>
               </div>
             </li>
@@ -481,11 +430,11 @@ export const EasyConnectView: React.FC<EasyConnectViewProps> = ({
               </span>
               <div>
                 <p className="font-medium text-slate-900">
-                  Chấp nhận kết nối một lần trên màn hình Tivi
+                  Chấp nhận kết nối trên màn hình Tivi
                 </p>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Tích chọn &ldquo;Luôn cho phép từ máy tính này&rdquo; khi Tivi
-                  hỏi xác nhận. Từ các lần sau TiviLink tự động kết nối ngay.
+                  Nhìn lên Tivi và tích chọn &ldquo;Luôn cho phép từ thiết bị
+                  này&rdquo; rồi bấm OK.
                 </p>
               </div>
             </li>

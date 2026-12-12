@@ -7,11 +7,12 @@ import {
   Plus,
   Trash2,
   Tv,
+  Wifi,
 } from "lucide-react";
 import {
-  DEFAULT_APPS,
   DEFAULT_DEVICES,
   DEFAULT_FILES,
+  mapPackagesToTvApps,
 } from "./data/defaultTvProfiles";
 import {
   ActiveTab,
@@ -31,13 +32,20 @@ import { FilesAndApkView } from "./components/FilesAndApkView";
 import { SystemAndScreensView } from "./components/SystemAndScreensView";
 import { EasyConnectView } from "./components/EasyConnectModal";
 import { renderTvScreenshotPng } from "./utils/screenshotCanvas";
-import { execTvBridge } from "./utils/nativeAdb";
+import {
+  captureTvScreenshotBridge,
+  connectTvBridge,
+  execTvBridge,
+  fetchInstalledPackagesBridge,
+  installApkBridge,
+  pushFileBridge,
+} from "./utils/nativeAdb";
 
 const STORAGE_KEYS = {
-  devices: "tivilink_devices_v1",
-  apps: "tivilink_apps_v1",
-  files: "tivilink_files_v1",
-  screenshots: "tivilink_screenshots_v1",
+  devices: "tivilink_devices_v2",
+  apps: "tivilink_apps_v2",
+  files: "tivilink_files_v2",
+  screenshots: "tivilink_screenshots_v2",
 };
 
 function formatTimeNow(): string {
@@ -59,15 +67,29 @@ function loadFromStorage<T>(key: string, fallback: T): T {
 }
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<ActiveTab>("remote");
-  const [devices, setDevices] = useState<TvDevice[]>(() =>
-    loadFromStorage(STORAGE_KEYS.devices, DEFAULT_DEVICES)
+  const [devices, setDevices] = useState<TvDevice[]>(() => {
+    try {
+      localStorage.removeItem("tivilink_devices_v1");
+      localStorage.removeItem("tivilink_apps_v1");
+      localStorage.removeItem("tivilink_files_v1");
+      localStorage.removeItem("tivilink_screenshots_v1");
+    } catch {
+      // Ignore storage cleanup errors
+    }
+    return loadFromStorage(STORAGE_KEYS.devices, DEFAULT_DEVICES);
+  });
+
+  const [activeTab, setActiveTab] = useState<ActiveTab>(() =>
+    loadFromStorage<TvDevice[]>(STORAGE_KEYS.devices, DEFAULT_DEVICES).length > 0
+      ? "remote"
+      : "connect"
   );
+
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>(
-    () => loadFromStorage(STORAGE_KEYS.devices, DEFAULT_DEVICES)[0]?.id || "tv-living-room"
+    () => loadFromStorage<TvDevice[]>(STORAGE_KEYS.devices, DEFAULT_DEVICES)[0]?.id || ""
   );
   const [apps, setApps] = useState<TvApp[]>(() =>
-    loadFromStorage(STORAGE_KEYS.apps, DEFAULT_APPS)
+    loadFromStorage(STORAGE_KEYS.apps, [])
   );
   const [files, setFiles] = useState<TvFileItem[]>(() =>
     loadFromStorage(STORAGE_KEYS.files, DEFAULT_FILES)
@@ -81,7 +103,7 @@ export default function App() {
   const [flashCapture, setFlashCapture] = useState(false);
 
   const activeDevice =
-    devices.find((d) => d.id === selectedDeviceId) || devices[0];
+    devices.find((d) => d.id === selectedDeviceId) || devices[0] || null;
 
   useEffect(() => {
     try {
@@ -127,6 +149,25 @@ export default function App() {
       .catch(() => setAdbAvailable(false));
   }, []);
 
+  const loadRealAppsForDevice = useCallback(async (ip: string, port: number) => {
+    const pkgs = await fetchInstalledPackagesBridge(ip, port);
+    if (pkgs.length > 0) {
+      const mapped = mapPackagesToTvApps(pkgs);
+      setApps(mapped);
+    }
+  }, []);
+
+  // Load real installed apps when switching to a saved TV
+  useEffect(() => {
+    if (!activeDevice || !activeDevice.isConnected) return;
+    if (
+      activeDevice.connectionType === "native_apk" ||
+      activeDevice.connectionType === "local_adb"
+    ) {
+      void loadRealAppsForDevice(activeDevice.ip, activeDevice.port);
+    }
+  }, [activeDevice?.id, loadRealAppsForDevice]);
+
   const appendLog = useCallback(
     (
       source: CommandLogEntry["source"],
@@ -153,15 +194,18 @@ export default function App() {
 
   const updateActiveDevice = useCallback(
     (updater: (prev: TvDevice) => TvDevice) => {
+      if (!activeDevice) return;
+      const targetId = activeDevice.id;
       setDevices((prev) =>
-        prev.map((d) => (d.id === activeDevice.id ? updater(d) : d))
+        prev.map((d) => (d.id === targetId ? updater(d) : d))
       );
     },
-    [activeDevice.id]
+    [activeDevice]
   );
 
   const sendHardwareAdbIfConnected = useCallback(
     (actionType: string, value: string) => {
+      if (!activeDevice) return;
       if (
         activeDevice.connectionType !== "local_adb" &&
         activeDevice.connectionType !== "native_apk"
@@ -175,23 +219,32 @@ export default function App() {
         value,
       }).catch(() => undefined);
     },
-    [activeDevice.connectionType, activeDevice.ip, activeDevice.port]
+    [activeDevice]
   );
 
   const handleCaptureScreenshot = useCallback(async () => {
-    if (!activeDevice.isConnected || activeDevice.isAsleep) return;
+    if (!activeDevice || !activeDevice.isConnected || activeDevice.isAsleep) {
+      return;
+    }
     setFlashCapture(true);
     window.setTimeout(() => setFlashCapture(false), 180);
 
     const currentApp = apps.find(
       (a) => a.packageName === activeDevice.currentAppPackage
     );
-    const dataUrl = await renderTvScreenshotPng(activeDevice, currentApp);
+
+    let dataUrl = await captureTvScreenshotBridge(
+      activeDevice.ip,
+      activeDevice.port
+    );
+    if (!dataUrl) {
+      dataUrl = await renderTvScreenshotPng(activeDevice, currentApp);
+    }
 
     const shot: TvScreenshot = {
       id: `${Date.now()}`,
       capturedAt: formatTimeNow(),
-      appName: currentApp?.name || "Màn hình chính Google TV",
+      appName: currentApp?.name || "Màn hình Tivi",
       appPackage: activeDevice.currentAppPackage,
       resolution: activeDevice.resolution,
       volume: activeDevice.volume,
@@ -214,8 +267,9 @@ export default function App() {
 
   const handleLaunchApp = useCallback(
     (pkg: string) => {
+      if (!activeDevice) return;
       const target = apps.find((a) => a.packageName === pkg);
-      if (!target || !target.isEnabled) return;
+      const label = target?.name || pkg;
 
       setApps((prev) =>
         prev.map((a) =>
@@ -227,28 +281,30 @@ export default function App() {
         isAsleep: false,
         currentAppPackage: pkg,
         isPlaying: true,
-        lastCommandLabel: `Đã mở ${target.name}`,
+        lastCommandLabel: `Đã mở ${label}`,
       }));
       sendHardwareAdbIfConnected("LAUNCH_APP", pkg);
       appendLog(
         "apps",
-        `Mở ứng dụng ${target.name}`,
+        `Mở ứng dụng ${label}`,
         `adb shell monkey -p ${pkg} -c android.intent.category.LAUNCHER 1`
       );
     },
-    [apps, appendLog, sendHardwareAdbIfConnected, updateActiveDevice]
+    [activeDevice, apps, appendLog, sendHardwareAdbIfConnected, updateActiveDevice]
   );
 
   const handleKeyEvent = useCallback(
     (keycode: string, labelVi: string) => {
-      if (!activeDevice.isConnected || activeDevice.isAsleep) return;
+      if (!activeDevice || !activeDevice.isConnected || activeDevice.isAsleep) {
+        return;
+      }
       const launcherApps = apps.filter(
         (a) => a.isEnabled && a.packageName !== "com.google.android.tv.launcher"
       );
       const railCount = Math.min(6, Math.max(1, launcherApps.length));
 
       updateActiveDevice((d) => {
-        let next = { ...d, lastCommandLabel: labelVi };
+        const next = { ...d, lastCommandLabel: labelVi };
 
         if (keycode === "KEYCODE_HOME") {
           next.currentAppPackage = "com.google.android.tv.launcher";
@@ -263,7 +319,10 @@ export default function App() {
         } else if (keycode === "KEYCODE_DPAD_LEFT") {
           next.focusedIndex = (d.focusedIndex - 1 + railCount) % railCount;
         } else if (keycode === "KEYCODE_DPAD_CENTER") {
-          if (d.currentAppPackage === "com.google.android.tv.launcher") {
+          if (
+            d.currentAppPackage === "com.google.android.tv.launcher" &&
+            launcherApps.length > 0
+          ) {
             const chosen = launcherApps[d.focusedIndex % railCount];
             if (chosen) {
               next.currentAppPackage = chosen.packageName;
@@ -286,15 +345,10 @@ export default function App() {
       });
 
       sendHardwareAdbIfConnected("KEYEVENT", keycode);
-      appendLog(
-        "remote",
-        labelVi,
-        `adb shell input keyevent ${keycode}`
-      );
+      appendLog("remote", labelVi, `adb shell input keyevent ${keycode}`);
     },
     [
-      activeDevice.isAsleep,
-      activeDevice.isConnected,
+      activeDevice,
       apps,
       appendLog,
       sendHardwareAdbIfConnected,
@@ -304,6 +358,7 @@ export default function App() {
 
   const handleVolumeDelta = useCallback(
     (delta: number) => {
+      if (!activeDevice) return;
       updateActiveDevice((d) => {
         const nextVol = Math.max(0, Math.min(100, d.volume + delta));
         return {
@@ -320,26 +375,37 @@ export default function App() {
       appendLog(
         "remote",
         delta >= 0 ? `Tăng âm lượng (+${delta})` : `Giảm âm lượng (${delta})`,
-        `adb shell input keyevent ${delta >= 0 ? "KEYCODE_VOLUME_UP" : "KEYCODE_VOLUME_DOWN"}`
+        `adb shell input keyevent ${
+          delta >= 0 ? "KEYCODE_VOLUME_UP" : "KEYCODE_VOLUME_DOWN"
+        }`
       );
     },
-    [appendLog, sendHardwareAdbIfConnected, updateActiveDevice]
+    [activeDevice, appendLog, sendHardwareAdbIfConnected, updateActiveDevice]
   );
 
   const handleVolumeSet = useCallback(
     (value: number) => {
+      if (!activeDevice) return;
       const clamped = Math.max(0, Math.min(100, value));
+      const diff = clamped - activeDevice.volume;
       updateActiveDevice((d) => ({
         ...d,
         muted: clamped === 0,
         volume: clamped,
         lastCommandLabel: `Âm lượng ${clamped}%`,
       }));
+      if (diff !== 0) {
+        sendHardwareAdbIfConnected(
+          "KEYEVENT",
+          diff > 0 ? "KEYCODE_VOLUME_UP" : "KEYCODE_VOLUME_DOWN"
+        );
+      }
     },
-    [updateActiveDevice]
+    [activeDevice, sendHardwareAdbIfConnected, updateActiveDevice]
   );
 
   const handleMuteToggle = useCallback(() => {
+    if (!activeDevice) return;
     updateActiveDevice((d) => ({
       ...d,
       muted: !d.muted,
@@ -351,9 +417,10 @@ export default function App() {
       activeDevice.muted ? "Bật tiếng Tivi" : "Tắt tiếng Tivi",
       "adb shell input keyevent KEYCODE_VOLUME_MUTE"
     );
-  }, [activeDevice.muted, appendLog, sendHardwareAdbIfConnected, updateActiveDevice]);
+  }, [activeDevice, appendLog, sendHardwareAdbIfConnected, updateActiveDevice]);
 
   const handlePowerToggle = useCallback(() => {
+    if (!activeDevice) return;
     const nextAsleep = !activeDevice.isAsleep;
     updateActiveDevice((d) => ({
       ...d,
@@ -363,16 +430,18 @@ export default function App() {
         : "Đã bật màn hình Tivi",
     }));
     sendHardwareAdbIfConnected(
-      "POWER_SLEEP",
+      nextAsleep ? "POWER_SLEEP" : "POWER_WAKE",
       nextAsleep ? "SLEEP" : "WAKEUP"
     );
     appendLog(
       "system",
       nextAsleep ? "Đưa Tivi vào chế độ ngủ" : "Đánh thức Tivi",
-      `adb shell input keyevent ${nextAsleep ? "KEYCODE_SLEEP" : "KEYCODE_WAKEUP"}`
+      `adb shell input keyevent ${
+        nextAsleep ? "KEYCODE_SLEEP" : "KEYCODE_WAKEUP"
+      }`
     );
   }, [
-    activeDevice.isAsleep,
+    activeDevice,
     appendLog,
     sendHardwareAdbIfConnected,
     updateActiveDevice,
@@ -380,6 +449,7 @@ export default function App() {
 
   const handleSendText = useCallback(
     (text: string) => {
+      if (!activeDevice) return;
       updateActiveDevice((d) => ({
         ...d,
         searchQuery: text,
@@ -392,11 +462,12 @@ export default function App() {
         `adb shell input text "${text.replace(/\s+/g, "%s")}"`
       );
     },
-    [appendLog, sendHardwareAdbIfConnected, updateActiveDevice]
+    [activeDevice, appendLog, sendHardwareAdbIfConnected, updateActiveDevice]
   );
 
   const handleExecuteVoiceActions = useCallback(
     (transcript: string, replyVi: string, actions: ParsedTvAction[]) => {
+      if (!activeDevice) return;
       actions.forEach((act) => {
         if (act.type === "LAUNCH_APP") {
           const found =
@@ -404,9 +475,7 @@ export default function App() {
             apps.find((a) =>
               a.name.toLowerCase().includes(act.value.toLowerCase())
             );
-          if (found) {
-            handleLaunchApp(found.packageName);
-          }
+          handleLaunchApp(found ? found.packageName : act.value);
         } else if (act.type === "KEYEVENT") {
           handleKeyEvent(act.value, act.labelVi || act.value);
         } else if (act.type === "INPUT_TEXT" || act.type === "OPEN_URL") {
@@ -415,7 +484,25 @@ export default function App() {
           if (act.value.startsWith("+") || act.value.startsWith("-")) {
             const delta = parseInt(act.value, 10);
             if (!Number.isNaN(delta)) {
-              handleVolumeDelta(delta * 4);
+              const repeats = Math.min(8, Math.max(1, Math.abs(delta)));
+              for (let i = 0; i < repeats; i++) {
+                sendHardwareAdbIfConnected(
+                  "KEYEVENT",
+                  delta >= 0 ? "KEYCODE_VOLUME_UP" : "KEYCODE_VOLUME_DOWN"
+                );
+              }
+              updateActiveDevice((d) => {
+                const nextVol = Math.max(
+                  0,
+                  Math.min(100, d.volume + delta * 3)
+                );
+                return {
+                  ...d,
+                  muted: false,
+                  volume: nextVol,
+                  lastCommandLabel: `Âm lượng ${nextVol}%`,
+                };
+              });
             }
           } else {
             const abs = parseInt(act.value, 10);
@@ -462,6 +549,7 @@ export default function App() {
       );
     },
     [
+      activeDevice,
       appendLog,
       apps,
       handleCaptureScreenshot,
@@ -469,17 +557,16 @@ export default function App() {
       handleLaunchApp,
       handleMuteToggle,
       handleSendText,
-      handleVolumeDelta,
       handleVolumeSet,
       sendHardwareAdbIfConnected,
       updateActiveDevice,
     ]
   );
 
-  // Keyboard arrow shortcuts when on Remote tab and not focused inside input
+  // Keyboard arrow shortcuts when on Remote tab
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (activeTab !== "remote") return;
+      if (activeTab !== "remote" || !activeDevice) return;
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA") return;
 
@@ -505,49 +592,15 @@ export default function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [activeTab, handleKeyEvent]);
+  }, [activeDevice, activeTab, handleKeyEvent]);
 
-  const handleInstallApkFile = (fileName: string, sizeMb: number) => {
-    const cleanName = fileName
-      .replace(/\.apk$/i, "")
-      .replace(/[_-]+/g, " ")
-      .trim();
-    const pkg = `com.sideload.${cleanName
-      .toLowerCase()
-      .replace(/[^a-z0-9]/g, "")
-      .slice(0, 18) || "app"}`;
-
-    setApps((prev) => {
-      if (prev.some((a) => a.packageName === pkg)) {
-        return prev.map((a) =>
-          a.packageName === pkg ? { ...a, isEnabled: true } : a
-        );
-      }
-      return [
-        {
-          packageName: pkg,
-          name: cleanName || "Ứng dụng APK mới",
-          category: "Tiện ích",
-          version: "1.0.0",
-          sizeMb: Math.max(1.2, sizeMb),
-          isSystem: false,
-          isEnabled: true,
-          isRunning: false,
-          shortCode: (cleanName.slice(0, 2) || "AP").toUpperCase(),
-          accentHex: "#2563EB",
-        },
-        ...prev,
-      ];
-    });
-
-    appendLog(
-      "files",
-      `Cài đặt APK "${cleanName}" lên ${activeDevice.name}`,
-      `adb -s ${activeDevice.ip}:${activeDevice.port} install -r "/sdcard/Download/${fileName}"`
-    );
-  };
-
-  const handleUploadFile = (file: File, installImmediately: boolean) => {
+  const handleUploadFile = async (
+    file: File,
+    installImmediately: boolean
+  ): Promise<{ ok: boolean; message: string }> => {
+    if (!activeDevice) {
+      return { ok: false, message: "Chưa có Tivi nào được kết nối." };
+    }
     const sizeMb = file.size / (1024 * 1024);
     const sizeLabel =
       sizeMb >= 1
@@ -556,25 +609,72 @@ export default function App() {
     const isApk = file.name.toLowerCase().endsWith(".apk");
     const isMedia = /\.(mp4|mkv|jpg|jpeg|png)$/i.test(file.name);
 
+    if (isApk && installImmediately) {
+      const res = await installApkBridge(
+        activeDevice.ip,
+        activeDevice.port,
+        file
+      );
+      if (!res.ok) {
+        appendLog(
+          "files",
+          `Lỗi cài APK ${file.name}`,
+          res.error || "adb install failed",
+          "error"
+        );
+        return {
+          ok: false,
+          message: res.error || `Không thể cài đặt "${file.name}".`,
+        };
+      }
+      await loadRealAppsForDevice(activeDevice.ip, activeDevice.port);
+      appendLog(
+        "files",
+        `Đã cài đặt "${file.name}" lên ${activeDevice.name}`,
+        `adb -s ${activeDevice.ip}:${activeDevice.port} install "${file.name}"`
+      );
+      return {
+        ok: true,
+        message: `Đã cài đặt thành công "${file.name}" lên ${activeDevice.name}.`,
+      };
+    }
+
+    const pushRes = await pushFileBridge(
+      activeDevice.ip,
+      activeDevice.port,
+      file
+    );
+    if (!pushRes.ok) {
+      appendLog(
+        "files",
+        `Lỗi gửi tệp ${file.name}`,
+        pushRes.error || "adb push failed",
+        "error"
+      );
+      return {
+        ok: false,
+        message: pushRes.error || `Không thể gửi "${file.name}" sang Tivi.`,
+      };
+    }
+
     const newItem: TvFileItem = {
       id: `file-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
       name: file.name,
-      path: `/sdcard/Download/${file.name}`,
+      path: pushRes.path || `/sdcard/Download/${file.name}`,
       sizeLabel,
       kind: isApk ? "apk" : isMedia ? "media" : "document",
       addedAt: formatTimeNow(),
     };
-
     setFiles((prev) => [newItem, ...prev]);
     appendLog(
       "files",
-      `Chuyển tệp "${file.name}" sang Tivi`,
+      `Chuyển tệp "${file.name}" sang ${activeDevice.name}`,
       `adb -s ${activeDevice.ip}:${activeDevice.port} push "${file.name}" /sdcard/Download/`
     );
-
-    if (isApk && installImmediately) {
-      handleInstallApkFile(file.name, sizeMb);
-    }
+    return {
+      ok: true,
+      message: `Đã gửi "${file.name}" vào ${newItem.path} trên Tivi.`,
+    };
   };
 
   const navItems: Array<{
@@ -604,20 +704,43 @@ export default function App() {
     },
   ];
 
+  const renderNoTvEmptyState = () => (
+    <div className="bg-white border border-slate-200 rounded-xl p-8 sm:p-12 text-center space-y-4">
+      <div className="w-12 h-12 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center mx-auto">
+        <Wifi className="w-6 h-6" />
+      </div>
+      <div className="max-w-md mx-auto">
+        <h2 className="text-lg font-semibold text-slate-900">
+          Chưa có Tivi nào được kết nối
+        </h2>
+        <p className="text-sm text-slate-500 mt-1">
+          Hãy quét mạng Wi-Fi hoặc nhập địa chỉ IP của Android TV / Google TV
+          tại nhà bạn để bắt đầu điều khiển và quản lý ứng dụng.
+        </p>
+      </div>
+      <button
+        type="button"
+        onClick={() => setActiveTab("connect")}
+        className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold bg-blue-600 hover:bg-blue-700 text-white rounded-xl transition-colors cursor-pointer"
+      >
+        <Plus className="w-4 h-4" />
+        <span>Kết nối Tivi ngay</span>
+      </button>
+    </div>
+  );
+
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
       {/* Strictly 3-Zone Top Bar Contract */}
       <header className="sticky top-0 z-30 bg-white/95 backdrop-blur border-b border-slate-200 px-4 sm:px-6 h-14 flex items-center justify-between gap-8">
-        {/* Zone 1: Single text wordmark */}
         <button
           type="button"
-          onClick={() => setActiveTab("remote")}
+          onClick={() => setActiveTab(activeDevice ? "remote" : "connect")}
           className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 cursor-pointer font-display"
         >
           TiviLink
         </button>
 
-        {/* Zone 2: 4 single-line navigation links */}
         <nav className="hidden md:flex items-center gap-6 text-sm font-medium">
           {navItems.map((item) => (
             <button
@@ -635,7 +758,6 @@ export default function App() {
           ))}
         </nav>
 
-        {/* Zone 3: 1 primary CTA button */}
         <div className="shrink-0">
           <button
             type="button"
@@ -650,12 +772,12 @@ export default function App() {
 
       {/* Main Workspace */}
       <div className="flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 py-5 pb-20 md:pb-8 flex flex-col lg:flex-row gap-6">
-        {/* Left Sidebar: Saved TVs & Section Quick Access */}
+        {/* Left Sidebar: Saved Real TVs */}
         <aside className="w-full lg:w-[260px] shrink-0 space-y-4">
           <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
             <div className="flex items-center justify-between">
               <h2 className="text-xs font-semibold text-slate-500">
-                Thiết bị đã lưu ({devices.length})
+                Tivi đã kết nối ({devices.length})
               </h2>
               <button
                 type="button"
@@ -666,39 +788,48 @@ export default function App() {
               </button>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 gap-2">
-              {devices.map((tv) => {
-                const isSelected = tv.id === activeDevice.id;
-                return (
-                  <div
-                    key={tv.id}
-                    className={`group flex items-start justify-between gap-2 p-2.5 rounded-lg border transition-colors ${
-                      isSelected
-                        ? "bg-blue-50/70 border-blue-300"
-                        : "bg-white border-slate-200 hover:border-slate-300"
-                    }`}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => setSelectedDeviceId(tv.id)}
-                      className="flex-1 text-left min-w-0 cursor-pointer"
+            {devices.length === 0 ? (
+              <p className="text-xs text-slate-500 py-2">
+                Chưa có Tivi nào. Bấm &ldquo;Thêm Tivi&rdquo; để quét Wi-Fi hoặc
+                nhập IP của Tivi ở nhà.
+              </p>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 gap-2">
+                {devices.map((tv) => {
+                  const isSelected = activeDevice?.id === tv.id;
+                  return (
+                    <div
+                      key={tv.id}
+                      className={`group flex items-start justify-between gap-2 p-2.5 rounded-lg border transition-colors ${
+                        isSelected
+                          ? "bg-blue-50/70 border-blue-300"
+                          : "bg-white border-slate-200 hover:border-slate-300"
+                      }`}
                     >
-                      <div className="flex items-center gap-2">
-                        <Tv
-                          className={`w-4 h-4 shrink-0 ${
-                            isSelected ? "text-blue-700" : "text-slate-500"
-                          }`}
-                        />
-                        <span className="text-sm font-semibold text-slate-900 truncate">
-                          {tv.name}
-                        </span>
-                      </div>
-                      <p className="text-xs text-slate-500 mt-1 font-mono tabular-nums truncate pl-6">
-                        {tv.ip} · {tv.isAsleep ? "Đang ngủ" : "Sẵn sàng"}
-                      </p>
-                    </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedDeviceId(tv.id);
+                          if (activeTab === "connect") setActiveTab("remote");
+                        }}
+                        className="flex-1 text-left min-w-0 cursor-pointer"
+                      >
+                        <div className="flex items-center gap-2">
+                          <Tv
+                            className={`w-4 h-4 shrink-0 ${
+                              isSelected ? "text-blue-700" : "text-slate-500"
+                            }`}
+                          />
+                          <span className="text-sm font-semibold text-slate-900 truncate">
+                            {tv.name}
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-500 mt-1 font-mono tabular-nums truncate pl-6">
+                          {tv.ip}:{tv.port} ·{" "}
+                          {tv.isAsleep ? "Đang ngủ" : "Đã kết nối"}
+                        </p>
+                      </button>
 
-                    {devices.length > 1 && (
                       <button
                         type="button"
                         onClick={() => {
@@ -706,8 +837,12 @@ export default function App() {
                             (d) => d.id !== tv.id
                           );
                           setDevices(remaining);
-                          if (selectedDeviceId === tv.id && remaining[0]) {
-                            setSelectedDeviceId(remaining[0].id);
+                          if (selectedDeviceId === tv.id) {
+                            setSelectedDeviceId(remaining[0]?.id || "");
+                          }
+                          if (remaining.length === 0) {
+                            setApps([]);
+                            setActiveTab("connect");
                           }
                         }}
                         aria-label={`Xóa ${tv.name}`}
@@ -715,14 +850,13 @@ export default function App() {
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
-          {/* Desktop Sidebar Navigation */}
           <div className="hidden lg:block bg-white border border-slate-200 rounded-xl p-2 space-y-1">
             {navItems.map((item) => (
               <button
@@ -744,185 +878,213 @@ export default function App() {
 
         {/* Main Content Viewport */}
         <main className="flex-1 min-w-0 space-y-6">
-          {activeTab === "remote" && (
-            <div className="space-y-6">
-              <VoiceControlPanel
-                device={activeDevice}
-                apps={apps}
-                onExecuteActions={handleExecuteVoiceActions}
-                history={voiceHistory}
-              />
-
-              <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-                <div className="xl:col-span-7">
-                  <TvScreenPreview
+          {activeTab !== "connect" && !activeDevice ? (
+            renderNoTvEmptyState()
+          ) : (
+            <>
+              {activeTab === "remote" && activeDevice && (
+                <div className="space-y-6">
+                  <VoiceControlPanel
                     device={activeDevice}
                     apps={apps}
-                    flashCapture={flashCapture}
-                    onLaunchApp={handleLaunchApp}
-                    onWakeTv={handlePowerToggle}
-                    onReconnect={() =>
+                    onExecuteActions={handleExecuteVoiceActions}
+                    history={voiceHistory}
+                  />
+
+                  <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+                    <div className="xl:col-span-7">
+                      <TvScreenPreview
+                        device={activeDevice}
+                        apps={apps}
+                        flashCapture={flashCapture}
+                        onLaunchApp={handleLaunchApp}
+                        onWakeTv={handlePowerToggle}
+                        onReconnect={async () => {
+                          const res = await connectTvBridge({
+                            ip: activeDevice.ip,
+                            port: activeDevice.port,
+                          });
+                          updateActiveDevice((d) => ({
+                            ...d,
+                            isConnected: res.connected,
+                            lastCommandLabel: res.connected
+                              ? "Đã kết nối lại"
+                              : res.error || "Kết nối lại thất bại",
+                          }));
+                        }}
+                        onCaptureScreenshot={() =>
+                          void handleCaptureScreenshot()
+                        }
+                      />
+                    </div>
+
+                    <div className="xl:col-span-5">
+                      <RemoteControlPad
+                        disabled={!activeDevice.isConnected}
+                        isAsleep={activeDevice.isAsleep}
+                        isPlaying={activeDevice.isPlaying}
+                        volume={activeDevice.volume}
+                        muted={activeDevice.muted}
+                        onKeyEvent={handleKeyEvent}
+                        onVolumeDelta={handleVolumeDelta}
+                        onVolumeSet={handleVolumeSet}
+                        onMuteToggle={handleMuteToggle}
+                        onPowerToggle={handlePowerToggle}
+                        onSendText={handleSendText}
+                        onClearText={() =>
+                          updateActiveDevice((d) => ({
+                            ...d,
+                            searchQuery: "",
+                            lastCommandLabel: "Đã xóa ô tìm kiếm",
+                          }))
+                        }
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {activeTab === "apps" && activeDevice && (
+                <AppManagerView
+                  apps={apps}
+                  currentAppPackage={activeDevice.currentAppPackage}
+                  onLaunchApp={(pkg) => {
+                    handleLaunchApp(pkg);
+                    setActiveTab("remote");
+                  }}
+                  onForceStopApp={(pkg) => {
+                    const target = apps.find((a) => a.packageName === pkg);
+                    setApps((prev) =>
+                      prev.map((a) =>
+                        a.packageName === pkg ? { ...a, isRunning: false } : a
+                      )
+                    );
+                    if (activeDevice.currentAppPackage === pkg) {
                       updateActiveDevice((d) => ({
                         ...d,
-                        isConnected: true,
-                        lastCommandLabel: "Đã kết nối lại",
-                      }))
+                        currentAppPackage: "com.google.android.tv.launcher",
+                        lastCommandLabel: `Đã dừng ${target?.name || pkg}`,
+                      }));
                     }
-                    onCaptureScreenshot={() => void handleCaptureScreenshot()}
-                  />
-                </div>
-
-                <div className="xl:col-span-5">
-                  <RemoteControlPad
-                    disabled={!activeDevice.isConnected}
-                    isAsleep={activeDevice.isAsleep}
-                    isPlaying={activeDevice.isPlaying}
-                    volume={activeDevice.volume}
-                    muted={activeDevice.muted}
-                    onKeyEvent={handleKeyEvent}
-                    onVolumeDelta={handleVolumeDelta}
-                    onVolumeSet={handleVolumeSet}
-                    onMuteToggle={handleMuteToggle}
-                    onPowerToggle={handlePowerToggle}
-                    onSendText={handleSendText}
-                    onClearText={() =>
+                    sendHardwareAdbIfConnected("FORCE_STOP", pkg);
+                    appendLog(
+                      "apps",
+                      `Buộc dừng ${target?.name || pkg}`,
+                      `adb shell am force-stop ${pkg}`
+                    );
+                  }}
+                  onToggleEnableApp={(pkg) => {
+                    const target = apps.find((a) => a.packageName === pkg);
+                    const nextEnabled = !(target?.isEnabled ?? true);
+                    setApps((prev) =>
+                      prev.map((a) =>
+                        a.packageName === pkg
+                          ? { ...a, isEnabled: nextEnabled, isRunning: false }
+                          : a
+                      )
+                    );
+                    sendHardwareAdbIfConnected(
+                      nextEnabled ? "ENABLE_APP" : "DISABLE_APP",
+                      pkg
+                    );
+                    appendLog(
+                      "apps",
+                      `${nextEnabled ? "Bật" : "Vô hiệu hóa"} ${
+                        target?.name || pkg
+                      }`,
+                      `adb shell pm ${
+                        nextEnabled ? "enable" : "disable-user --user 0"
+                      } ${pkg}`
+                    );
+                  }}
+                  onUninstallApp={(pkg) => {
+                    const target = apps.find((a) => a.packageName === pkg);
+                    setApps((prev) =>
+                      prev.filter((a) => a.packageName !== pkg)
+                    );
+                    if (activeDevice.currentAppPackage === pkg) {
                       updateActiveDevice((d) => ({
                         ...d,
-                        searchQuery: "",
-                        lastCommandLabel: "Đã xóa ô tìm kiếm",
-                      }))
+                        currentAppPackage: "com.google.android.tv.launcher",
+                      }));
                     }
-                  />
-                </div>
-              </div>
-            </div>
-          )}
+                    sendHardwareAdbIfConnected("UNINSTALL_APP", pkg);
+                    appendLog(
+                      "apps",
+                      `Gỡ cài đặt ${target?.name || pkg}`,
+                      `adb shell pm uninstall --user 0 ${pkg}`
+                    );
+                  }}
+                  onGoToApkUpload={() => setActiveTab("files")}
+                />
+              )}
 
-          {activeTab === "apps" && (
-            <AppManagerView
-              apps={apps}
-              currentAppPackage={activeDevice.currentAppPackage}
-              onLaunchApp={(pkg) => {
-                handleLaunchApp(pkg);
-                setActiveTab("remote");
-              }}
-              onForceStopApp={(pkg) => {
-                const target = apps.find((a) => a.packageName === pkg);
-                setApps((prev) =>
-                  prev.map((a) =>
-                    a.packageName === pkg ? { ...a, isRunning: false } : a
-                  )
-                );
-                if (activeDevice.currentAppPackage === pkg) {
-                  updateActiveDevice((d) => ({
-                    ...d,
-                    currentAppPackage: "com.google.android.tv.launcher",
-                    lastCommandLabel: `Đã dừng ${target?.name || pkg}`,
-                  }));
-                }
-                appendLog(
-                  "apps",
-                  `Buộc dừng ${target?.name || pkg}`,
-                  `adb shell am force-stop ${pkg}`
-                );
-              }}
-              onToggleEnableApp={(pkg) => {
-                const target = apps.find((a) => a.packageName === pkg);
-                const nextEnabled = !(target?.isEnabled ?? true);
-                setApps((prev) =>
-                  prev.map((a) =>
-                    a.packageName === pkg
-                      ? { ...a, isEnabled: nextEnabled, isRunning: false }
-                      : a
-                  )
-                );
-                appendLog(
-                  "apps",
-                  `${nextEnabled ? "Bật" : "Vô hiệu hóa"} ${target?.name || pkg}`,
-                  `adb shell pm ${nextEnabled ? "enable" : "disable-user"} ${pkg}`
-                );
-              }}
-              onUninstallApp={(pkg) => {
-                const target = apps.find((a) => a.packageName === pkg);
-                setApps((prev) => prev.filter((a) => a.packageName !== pkg));
-                if (activeDevice.currentAppPackage === pkg) {
-                  updateActiveDevice((d) => ({
-                    ...d,
-                    currentAppPackage: "com.google.android.tv.launcher",
-                  }));
-                }
-                appendLog(
-                  "apps",
-                  `Gỡ cài đặt ${target?.name || pkg}`,
-                  `adb uninstall ${pkg}`
-                );
-              }}
-              onGoToApkUpload={() => setActiveTab("files")}
-            />
-          )}
+              {activeTab === "files" && activeDevice && (
+                <FilesAndApkView
+                  deviceName={activeDevice.name}
+                  files={files}
+                  onUploadFile={handleUploadFile}
+                  onInstallExistingApk={async (item) => {
+                    return {
+                      ok: false,
+                      message: `Hãy chọn lại tệp ${item.name} từ điện thoại để cài đặt qua ADB.`,
+                    };
+                  }}
+                  onDeleteFile={(id) => {
+                    const target = files.find((f) => f.id === id);
+                    setFiles((prev) => prev.filter((f) => f.id !== id));
+                    if (target) {
+                      appendLog(
+                        "files",
+                        `Xóa mục ${target.name} khỏi danh sách`,
+                        `adb shell rm "${target.path}"`
+                      );
+                    }
+                  }}
+                />
+              )}
 
-          {activeTab === "files" && (
-            <FilesAndApkView
-              deviceName={activeDevice.name}
-              files={files}
-              onUploadFile={handleUploadFile}
-              onInstallExistingApk={(item) => {
-                const mb = parseFloat(item.sizeLabel) || 20;
-                handleInstallApkFile(item.name, mb);
-              }}
-              onDeleteFile={(id) => {
-                const target = files.find((f) => f.id === id);
-                setFiles((prev) => prev.filter((f) => f.id !== id));
-                if (target) {
-                  appendLog(
-                    "files",
-                    `Xóa tệp ${target.name} khỏi Tivi`,
-                    `adb shell rm "${target.path}"`
-                  );
-                }
-              }}
-            />
-          )}
-
-          {activeTab === "system" && (
-            <SystemAndScreensView
-              device={activeDevice}
-              screenshots={screenshots}
-              logs={logs}
-              onCaptureScreenshot={() => void handleCaptureScreenshot()}
-              onDeleteScreenshot={(id) =>
-                setScreenshots((prev) => prev.filter((s) => s.id !== id))
-              }
-              onRebootTv={() => {
-                updateActiveDevice((d) => ({
-                  ...d,
-                  isAsleep: false,
-                  currentAppPackage: "com.google.android.tv.launcher",
-                  searchQuery: "",
-                  lastCommandLabel: "Đã khởi động lại Tivi",
-                }));
-                sendHardwareAdbIfConnected("POWER_REBOOT", "REBOOT");
-                appendLog(
-                  "system",
-                  `Khởi động lại ${activeDevice.name}`,
-                  `adb -s ${activeDevice.ip}:${activeDevice.port} reboot`
-                );
-              }}
-              onSleepTv={handlePowerToggle}
-              onClearCache={() => {
-                updateActiveDevice((d) => ({
-                  ...d,
-                  ramUsedGb: Math.max(1.1, Number((d.ramUsedGb - 0.4).toFixed(1))),
-                  lastCommandLabel: "Đã giải phóng bộ nhớ đệm",
-                }));
-                appendLog(
-                  "system",
-                  "Dọn bộ nhớ đệm ứng dụng",
-                  "adb shell pm trim-caches 512M"
-                );
-              }}
-              onClearLogs={() => setLogs([])}
-            />
+              {activeTab === "system" && activeDevice && (
+                <SystemAndScreensView
+                  device={activeDevice}
+                  screenshots={screenshots}
+                  logs={logs}
+                  onCaptureScreenshot={() => void handleCaptureScreenshot()}
+                  onDeleteScreenshot={(id) =>
+                    setScreenshots((prev) => prev.filter((s) => s.id !== id))
+                  }
+                  onRebootTv={() => {
+                    updateActiveDevice((d) => ({
+                      ...d,
+                      isAsleep: false,
+                      currentAppPackage: "com.google.android.tv.launcher",
+                      searchQuery: "",
+                      lastCommandLabel: "Đã gửi lệnh khởi động lại Tivi",
+                    }));
+                    sendHardwareAdbIfConnected("POWER_REBOOT", "REBOOT");
+                    appendLog(
+                      "system",
+                      `Khởi động lại ${activeDevice.name}`,
+                      `adb -s ${activeDevice.ip}:${activeDevice.port} reboot`
+                    );
+                  }}
+                  onSleepTv={handlePowerToggle}
+                  onClearCache={() => {
+                    updateActiveDevice((d) => ({
+                      ...d,
+                      lastCommandLabel: "Đã gửi lệnh dọn bộ nhớ đệm",
+                    }));
+                    sendHardwareAdbIfConnected("CLEAR_CACHE", "512M");
+                    appendLog(
+                      "system",
+                      "Dọn bộ nhớ đệm ứng dụng",
+                      "adb shell pm trim-caches 512M"
+                    );
+                  }}
+                  onClearLogs={() => setLogs([])}
+                />
+              )}
+            </>
           )}
 
           {activeTab === "connect" && (
@@ -937,6 +1099,11 @@ export default function App() {
                       d.id === existing.id
                         ? {
                             ...d,
+                            name: params.name,
+                            model: params.name,
+                            brand: params.brand,
+                            androidVersion: params.androidVersion,
+                            resolution: params.resolution,
                             isConnected: true,
                             connectionType: params.connectionType,
                             lastCommandLabel: "Đã kết nối thành công",
@@ -954,10 +1121,10 @@ export default function App() {
                     port: params.port,
                     androidVersion: params.androidVersion,
                     resolution: params.resolution,
-                    ramTotalGb: 3.0,
-                    ramUsedGb: 1.6,
+                    ramTotalGb: 2.0,
+                    ramUsedGb: 1.0,
                     storageTotalGb: 16.0,
-                    storageUsedGb: 7.4,
+                    storageUsedGb: 8.0,
                     isConnected: true,
                     connectionType: params.connectionType,
                     isAsleep: false,
@@ -968,14 +1135,15 @@ export default function App() {
                     currentChannel: 1,
                     searchQuery: "",
                     focusedIndex: 0,
-                    lastCommandLabel: "Mới ghép nối thành công",
+                    lastCommandLabel: "Đã kết nối thành công",
                   };
                   setDevices((prev) => [newTv, ...prev]);
                   setSelectedDeviceId(newTv.id);
                 }
+                void loadRealAppsForDevice(params.ip, params.port);
                 appendLog(
                   "system",
-                  `Kết nối Tivi ${params.name} (${params.ip})`,
+                  `Kết nối Tivi ${params.name} (${params.ip}:${params.port})`,
                   `adb connect ${params.ip}:${params.port}`
                 );
                 setActiveTab("remote");
@@ -985,7 +1153,7 @@ export default function App() {
         </main>
       </div>
 
-      {/* Compact Mobile Bottom Navigation (well under 15% mobile viewport height) */}
+      {/* Compact Mobile Bottom Navigation */}
       <nav className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-white border-t border-slate-200 grid grid-cols-4 h-14">
         {navItems.map((item) => (
           <button

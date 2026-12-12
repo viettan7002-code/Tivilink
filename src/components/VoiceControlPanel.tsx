@@ -6,6 +6,10 @@ import {
   getVoiceApiBaseUrl,
   parseVietnameseVoiceOffline,
 } from "../utils/localVoiceFallback";
+import {
+  isNativeAndroidApk,
+  nativeSpeechRecognizeBridge,
+} from "../utils/nativeAdb";
 
 interface SpeechRecognitionAlternativeLike {
   transcript: string;
@@ -54,15 +58,19 @@ export const VoiceControlPanel: React.FC<VoiceControlPanelProps> = ({
   const [manualCommand, setManualCommand] = useState("");
   const [speakFeedback, setSpeakFeedback] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [captureMode, setCaptureMode] = useState<"speech_api" | "audio_recorder">(
-    "speech_api"
-  );
+  const [captureMode, setCaptureMode] = useState<
+    "native_android" | "speech_api" | "audio_recorder"
+  >(() => (isNativeAndroidApk() ? "native_android" : "speech_api"));
 
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
 
   useEffect(() => {
+    if (isNativeAndroidApk()) {
+      setCaptureMode("native_android");
+      return;
+    }
     const win = window as unknown as {
       SpeechRecognition?: new () => SpeechRecognitionLike;
       webkitSpeechRecognition?: new () => SpeechRecognitionLike;
@@ -83,7 +91,11 @@ export const VoiceControlPanel: React.FC<VoiceControlPanelProps> = ({
   }, []);
 
   const speakVietnamese = (text: string) => {
-    if (!speakFeedback || typeof window === "undefined" || !("speechSynthesis" in window)) {
+    if (
+      !speakFeedback ||
+      typeof window === "undefined" ||
+      !("speechSynthesis" in window)
+    ) {
       return;
     }
     try {
@@ -106,9 +118,13 @@ export const VoiceControlPanel: React.FC<VoiceControlPanelProps> = ({
     const apiBase = getVoiceApiBaseUrl();
 
     try {
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), 3000);
+
       const res = await fetch(`${apiBase}/api/voice/parse`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
         body: JSON.stringify({
           text: clean,
           deviceName: device.name,
@@ -117,17 +133,18 @@ export const VoiceControlPanel: React.FC<VoiceControlPanelProps> = ({
             .map((a) => ({ name: a.name, packageName: a.packageName })),
         }),
       });
+      window.clearTimeout(timer);
+
+      const contentType = res.headers.get("content-type") || "";
+      if (!res.ok || !contentType.includes("application/json")) {
+        throw new Error("API_UNAVAILABLE");
+      }
 
       const data = (await res.json()) as {
         understood?: boolean;
         replyVi?: string;
         actions?: ParsedTvAction[];
-        error?: string;
       };
-
-      if (!res.ok) {
-        throw new Error(data.error || "Không thể xử lý câu lệnh.");
-      }
 
       const replyVi =
         data.replyVi || "Đã thực hiện yêu cầu của bạn trên Tivi.";
@@ -136,7 +153,7 @@ export const VoiceControlPanel: React.FC<VoiceControlPanelProps> = ({
       onExecuteActions(clean, replyVi, actions);
       speakVietnamese(replyVi);
     } catch {
-      // Offline / APK fallback for common Vietnamese TV commands
+      // Seamless local Vietnamese command parser (works 100% inside standalone APK)
       const fallback = parseVietnameseVoiceOffline(clean, apps);
       if (fallback.understood) {
         onExecuteActions(clean, fallback.replyVi, fallback.actions);
@@ -149,6 +166,29 @@ export const VoiceControlPanel: React.FC<VoiceControlPanelProps> = ({
     }
   };
 
+  const startNativeAndroidSpeech = async () => {
+    setErrorMsg(null);
+    setLiveTranscript("");
+    setIsListening(true);
+    try {
+      const transcript = await nativeSpeechRecognizeBridge();
+      setIsListening(false);
+      if (transcript) {
+        setLiveTranscript(transcript);
+        await processCommandText(transcript);
+      } else {
+        setErrorMsg("Chưa nghe thấy giọng nói. Hãy bấm lại Micro và nói rõ.");
+      }
+    } catch (err) {
+      setIsListening(false);
+      setErrorMsg(
+        err instanceof Error
+          ? err.message
+          : "Không thể mở nhận diện giọng nói trên điện thoại."
+      );
+    }
+  };
+
   const startBrowserSpeechRecognition = () => {
     const win = window as unknown as {
       SpeechRecognition?: new () => SpeechRecognitionLike;
@@ -156,7 +196,7 @@ export const VoiceControlPanel: React.FC<VoiceControlPanelProps> = ({
     };
     const SpeechRec = win.SpeechRecognition || win.webkitSpeechRecognition;
     if (!SpeechRec) {
-      startMediaRecorderFallback();
+      void startMediaRecorderFallback();
       return;
     }
 
@@ -184,15 +224,14 @@ export const VoiceControlPanel: React.FC<VoiceControlPanelProps> = ({
       setIsListening(false);
       if (event.error === "not-allowed") {
         setErrorMsg(
-          "Trình duyệt chưa được cấp quyền Micro. Hãy cho phép quyền Micro hoặc nhập lệnh bên cạnh."
+          "Chưa được cấp quyền Micro. Hãy cho phép quyền Micro trong cài đặt."
         );
       } else if (event.error === "no-speech") {
-        setErrorMsg("Chưa nghe thấy giọng nói. Hãy bấm nút Micro và nói rõ hơn.");
+        setErrorMsg("Chưa nghe thấy giọng nói. Hãy bấm lại Micro và nói rõ.");
       } else {
-        // Switch automatically to Gemini audio recorder if Web Speech API fails in sandbox
         setCaptureMode("audio_recorder");
         setErrorMsg(
-          "Trình duyệt không hỗ trợ nhận diện trực tiếp, đã chuyển sang chế độ Ghi âm Gemini. Hãy bấm lại Micro để nói."
+          "Trình duyệt không hỗ trợ nhận diện trực tiếp, đã chuyển sang Ghi âm. Hãy bấm lại Micro để nói."
         );
       }
     };
@@ -255,13 +294,14 @@ export const VoiceControlPanel: React.FC<VoiceControlPanelProps> = ({
               body: JSON.stringify({ audioBase64: base64, mimeType }),
             }
           );
+          const contentType = transRes.headers.get("content-type") || "";
+          if (!transRes.ok || !contentType.includes("application/json")) {
+            throw new Error("Không thể kết nối máy chủ phiên âm.");
+          }
           const transData = (await transRes.json()) as {
             transcript?: string;
             error?: string;
           };
-          if (!transRes.ok) {
-            throw new Error(transData.error || "Không thể nhận diện âm thanh.");
-          }
           const transcript = (transData.transcript || "").trim();
           if (!transcript) {
             setErrorMsg("Không nghe rõ nội dung câu lệnh. Vui lòng thử lại.");
@@ -272,7 +312,9 @@ export const VoiceControlPanel: React.FC<VoiceControlPanelProps> = ({
           await processCommandText(transcript);
         } catch (err) {
           setErrorMsg(
-            err instanceof Error ? err.message : "Lỗi xử lý âm thanh."
+            err instanceof Error
+              ? err.message
+              : "Không thể nhận diện âm thanh lúc này."
           );
           setIsProcessing(false);
         }
@@ -290,6 +332,13 @@ export const VoiceControlPanel: React.FC<VoiceControlPanelProps> = ({
   };
 
   const handleToggleMic = () => {
+    if (captureMode === "native_android") {
+      if (!isListening && !isProcessing) {
+        void startNativeAndroidSpeech();
+      }
+      return;
+    }
+
     if (isListening) {
       if (captureMode === "speech_api") {
         recognitionRef.current?.stop();
@@ -326,25 +375,31 @@ export const VoiceControlPanel: React.FC<VoiceControlPanelProps> = ({
             Điều khiển bằng giọng nói tiếng Việt
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            Ra lệnh tự nhiên cho {device.name} ·{" "}
-            {captureMode === "speech_api"
+            Ra lệnh cho {device.name} ·{" "}
+            {captureMode === "native_android"
+              ? "Micro Google Android"
+              : captureMode === "speech_api"
               ? "Nhận diện trực tiếp"
               : "Ghi âm thông minh"}
           </p>
         </div>
 
         <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() =>
-              setCaptureMode((m) =>
-                m === "speech_api" ? "audio_recorder" : "speech_api"
-              )
-            }
-            className="px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
-          >
-            {captureMode === "speech_api" ? "Dùng Ghi âm AI" : "Dùng Micro nhanh"}
-          </button>
+          {captureMode !== "native_android" && (
+            <button
+              type="button"
+              onClick={() =>
+                setCaptureMode((m) =>
+                  m === "speech_api" ? "audio_recorder" : "speech_api"
+                )
+              }
+              className="px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+            >
+              {captureMode === "speech_api"
+                ? "Dùng Ghi âm AI"
+                : "Dùng Micro nhanh"}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setSpeakFeedback((v) => !v)}
@@ -387,7 +442,7 @@ export const VoiceControlPanel: React.FC<VoiceControlPanelProps> = ({
               <span>
                 {captureMode === "audio_recorder"
                   ? "Bấm để gửi lệnh"
-                  : "Đang nghe... (Bấm dừng)"}
+                  : "Đang nghe..."}
               </span>
             </>
           ) : (
@@ -421,10 +476,15 @@ export const VoiceControlPanel: React.FC<VoiceControlPanelProps> = ({
       {liveTranscript && (
         <div className="text-xs text-slate-700 bg-slate-50 border border-slate-200 rounded-lg px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
           <span>
-            Bạn nói: <strong className="text-slate-900">&ldquo;{liveTranscript}&rdquo;</strong>
+            Bạn nói:{" "}
+            <strong className="text-slate-900">
+              &ldquo;{liveTranscript}&rdquo;
+            </strong>
           </span>
           {latestEntry && latestEntry.transcript === liveTranscript && (
-            <span className="text-blue-700 font-medium">{latestEntry.replyVi}</span>
+            <span className="text-blue-700 font-medium">
+              {latestEntry.replyVi}
+            </span>
           )}
         </div>
       )}

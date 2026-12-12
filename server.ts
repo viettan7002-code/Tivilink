@@ -233,6 +233,39 @@ Quy tắc:
     }
   });
 
+  // Scan local subnet / adb devices when local ADB is available
+  app.post("/api/adb/scan", async (req, res) => {
+    const port = Number((req.body as { port?: number })?.port) || 5555;
+    const adbAvailable = await checkLocalAdb();
+    if (!adbAvailable) {
+      res.json({
+        supported: false,
+        ips: [],
+        error:
+          "Trình duyệt web trên đám mây không thể quét mạng Wi-Fi ở nhà bạn. Hãy cài bản APK lên điện thoại cùng Wi-Fi với Tivi.",
+      });
+      return;
+    }
+
+    try {
+      const { stdout } = await execFileAsync("adb", ["devices"], { timeout: 3000 });
+      const ips = stdout
+        .split(/\r?\n/)
+        .slice(1)
+        .map((line) => line.trim().split(/\s+/)[0] || "")
+        .filter((id) => id.includes(":"))
+        .map((id) => id.split(":")[0]);
+
+      res.json({
+        supported: true,
+        ips: Array.from(new Set(ips)),
+        subnet: `Port ${port}`,
+      });
+    } catch {
+      res.json({ supported: true, ips: [] });
+    }
+  });
+
   // Probe & connect to real Android TV over LAN when local ADB is present
   app.post("/api/adb/connect", async (req, res) => {
     const { ip, port = 5555, pairingPort, pairingCode } = req.body as {
@@ -249,12 +282,12 @@ Quy tắc:
 
     const adbAvailable = await checkLocalAdb();
     if (!adbAvailable) {
-      res.json({
+      res.status(503).json({
         connected: false,
         adbAvailable: false,
         mode: "studio_preview",
-        message:
-          "Máy chủ đám mây không nằm chung mạng Wi-Fi với Tivi của bạn. Bạn vẫn có thể dùng đầy đủ tính năng ở chế độ Tivi Trực quan hoặc chạy TiviLink trên máy tính cùng mạng Wi-Fi để điều khiển Tivi thật qua ADB.",
+        error:
+          "Không thể kết nối Tivi nội bộ từ máy chủ đám mây. Hãy cài ứng dụng APK lên điện thoại cùng mạng Wi-Fi với Tivi.",
       });
       return;
     }
@@ -270,7 +303,7 @@ Quy tắc:
         });
       }
 
-      const reachable = await checkTcpPort(ip, Number(port), 1800);
+      const reachable = await checkTcpPort(ip, Number(port), 2000);
       if (!reachable) {
         res.status(404).json({
           connected: false,
@@ -280,13 +313,39 @@ Quy tắc:
         return;
       }
 
-      const { stdout } = await execFileAsync("adb", ["connect", `${ip}:${port}`], {
-        timeout: 5000,
+      const target = `${ip}:${port}`;
+      const { stdout } = await execFileAsync("adb", ["connect", target], {
+        timeout: 8000,
       });
+      const ok = stdout.includes("connected") || stdout.includes("already");
+      let model = "Android TV";
+      let brand = "Android TV";
+      let androidVersion = "Android TV";
+      let resolution = "1920x1080";
+      if (ok) {
+        try {
+          const [m, b, v, s] = await Promise.all([
+            execFileAsync("adb", ["-s", target, "shell", "getprop", "ro.product.model"], { timeout: 3000 }),
+            execFileAsync("adb", ["-s", target, "shell", "getprop", "ro.product.manufacturer"], { timeout: 3000 }),
+            execFileAsync("adb", ["-s", target, "shell", "getprop", "ro.build.version.release"], { timeout: 3000 }),
+            execFileAsync("adb", ["-s", target, "shell", "wm", "size"], { timeout: 3000 }),
+          ]);
+          model = m.stdout.trim() || model;
+          brand = b.stdout.trim() || brand;
+          androidVersion = v.stdout.trim() ? `Android TV ${v.stdout.trim()}` : androidVersion;
+          resolution = s.stdout.replace("Physical size:", "").trim() || resolution;
+        } catch {
+          // Keep defaults if getprop is blocked before authorization
+        }
+      }
       res.json({
-        connected: stdout.includes("connected") || stdout.includes("already"),
+        connected: ok,
         adbAvailable: true,
         mode: "local_adb",
+        model,
+        brand,
+        androidVersion,
+        resolution,
         output: stdout.trim(),
       });
     } catch (err) {
@@ -295,6 +354,46 @@ Quy tắc:
         adbAvailable: true,
         error: err instanceof Error ? err.message : "Lỗi kết nối ADB.",
       });
+    }
+  });
+
+  app.post("/api/adb/packages", async (req, res) => {
+    const { ip, port = 5555 } = req.body as { ip?: string; port?: number };
+    if (!ip || !isValidHostPort(ip, Number(port)) || !(await checkLocalAdb())) {
+      res.json({ packages: [] });
+      return;
+    }
+    try {
+      const { stdout } = await execFileAsync(
+        "adb",
+        ["-s", `${ip}:${port}`, "shell", "pm", "list", "packages", "-3"],
+        { timeout: 6000 }
+      );
+      const packages = stdout
+        .split(/\r?\n/)
+        .map((l) => l.replace(/^package:/, "").trim())
+        .filter(Boolean);
+      res.json({ packages });
+    } catch {
+      res.json({ packages: [] });
+    }
+  });
+
+  app.post("/api/adb/screencap", async (req, res) => {
+    const { ip, port = 5555 } = req.body as { ip?: string; port?: number };
+    if (!ip || !isValidHostPort(ip, Number(port)) || !(await checkLocalAdb())) {
+      res.status(404).json({ error: "Không có cầu nối ADB cục bộ." });
+      return;
+    }
+    try {
+      const { stdout } = await execFileAsync(
+        "adb",
+        ["-s", `${ip}:${port}`, "exec-out", "screencap", "-p"],
+        { encoding: "buffer", maxBuffer: 15 * 1024 * 1024, timeout: 8000 }
+      );
+      res.json({ base64: stdout.toString("base64") });
+    } catch {
+      res.status(500).json({ error: "Không thể chụp màn hình TV." });
     }
   });
 
@@ -325,6 +424,14 @@ Quy tắc:
         args = ["-s", target, "shell", "input", "keyevent", value];
       } else if (actionType === "LAUNCH_APP" && value && /^[a-zA-Z0-9._]+$/.test(value)) {
         args = ["-s", target, "shell", "monkey", "-p", value, "-c", "android.intent.category.LAUNCHER", "1"];
+      } else if (actionType === "FORCE_STOP" && value && /^[a-zA-Z0-9._]+$/.test(value)) {
+        args = ["-s", target, "shell", "am", "force-stop", value];
+      } else if (actionType === "DISABLE_APP" && value && /^[a-zA-Z0-9._]+$/.test(value)) {
+        args = ["-s", target, "shell", "pm", "disable-user", "--user", "0", value];
+      } else if (actionType === "ENABLE_APP" && value && /^[a-zA-Z0-9._]+$/.test(value)) {
+        args = ["-s", target, "shell", "pm", "enable", value];
+      } else if (actionType === "UNINSTALL_APP" && value && /^[a-zA-Z0-9._]+$/.test(value)) {
+        args = ["-s", target, "shell", "pm", "uninstall", "--user", "0", value];
       } else if (actionType === "INPUT_TEXT" && value) {
         const sanitized = value.replace(/["'\\$`;&|<>]/g, " ").trim().replace(/\s+/g, "%s");
         args = ["-s", target, "shell", "input", "text", sanitized];
@@ -332,8 +439,12 @@ Quy tắc:
         args = ["-s", target, "reboot"];
       } else if (actionType === "POWER_SLEEP") {
         args = ["-s", target, "shell", "input", "keyevent", "KEYCODE_SLEEP"];
+      } else if (actionType === "POWER_WAKE") {
+        args = ["-s", target, "shell", "input", "keyevent", "KEYCODE_WAKEUP"];
       } else if (actionType === "MUTE_TOGGLE") {
         args = ["-s", target, "shell", "input", "keyevent", "KEYCODE_VOLUME_MUTE"];
+      } else if (actionType === "CLEAR_CACHE") {
+        args = ["-s", target, "shell", "pm", "trim-caches", "512M"];
       } else {
         res.json({ executedOnHardware: false, mode: "local_adb_unsupported_op" });
         return;

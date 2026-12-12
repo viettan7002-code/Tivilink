@@ -1,4 +1,4 @@
-import { TvApp, TvDevice, TvFileItem } from "../types/tv";
+import { AppCategory, TvApp, TvDevice, TvFileItem } from "../types/tv";
 
 export const TV_AMBIENT_WALLPAPER =
   "/src/assets/images/tv_ambient_halong_1797000781386.jpg";
@@ -6,235 +6,131 @@ export const TV_AMBIENT_WALLPAPER =
 export const TV_LIVING_ROOM_GUIDE_IMG =
   "/src/assets/images/tv_cinema_backdrop_1797000782860.jpg";
 
-export const DEFAULT_APPS: TvApp[] = [
-  {
-    packageName: "com.google.android.youtube.tv",
+// No pre-seeded fake/demo TVs or fake files
+export const DEFAULT_DEVICES: TvDevice[] = [];
+export const DEFAULT_FILES: TvFileItem[] = [];
+
+export const KNOWN_TV_APP_META: Record<
+  string,
+  { name: string; category: AppCategory; shortCode: string; accentHex: string }
+> = {
+  "com.google.android.youtube.tv": {
     name: "YouTube TV",
     category: "Giải trí",
-    version: "4.36.302",
-    sizeMb: 68.4,
-    isSystem: false,
-    isEnabled: true,
-    isRunning: true,
     shortCode: "YT",
     accentHex: "#DC2626",
   },
-  {
-    packageName: "com.fptplay.activity",
+  "com.liskovsoft.smarttubetv.beta": {
+    name: "SmartTube",
+    category: "Giải trí",
+    shortCode: "ST",
+    accentHex: "#DC2626",
+  },
+  "com.teamsmart.videomanager.tv": {
+    name: "SmartTube Next",
+    category: "Giải trí",
+    shortCode: "ST",
+    accentHex: "#DC2626",
+  },
+  "com.fptplay.activity": {
     name: "FPT Play",
     category: "Giải trí",
-    version: "7.8.4",
-    sizeMb: 54.2,
-    isSystem: false,
-    isEnabled: true,
-    isRunning: false,
     shortCode: "FP",
     accentHex: "#EA580C",
   },
-  {
-    packageName: "vn.vieon.tv",
+  "vn.vieon.tv": {
     name: "VieON TV",
     category: "Giải trí",
-    version: "5.2.1",
-    sizeMb: 49.8,
-    isSystem: false,
-    isEnabled: true,
-    isRunning: false,
     shortCode: "VO",
     accentHex: "#0284C7",
   },
-  {
-    packageName: "com.netflix.ninja",
+  "com.netflix.ninja": {
     name: "Netflix",
     category: "Giải trí",
-    version: "10.3.2",
-    sizeMb: 82.0,
-    isSystem: false,
-    isEnabled: true,
-    isRunning: false,
     shortCode: "NF",
     accentHex: "#B91C1C",
   },
-  {
-    packageName: "vn.vtv.vtvgo",
+  "vn.vtv.vtvgo": {
     name: "VTVgo",
     category: "Giải trí",
-    version: "3.9.0",
-    sizeMb: 38.6,
-    isSystem: false,
-    isEnabled: true,
-    isRunning: false,
     shortCode: "VTV",
     accentHex: "#1D4ED8",
   },
-  {
-    packageName: "com.spotify.tv.android",
+  "com.viettel.tv360": {
+    name: "TV360",
+    category: "Giải trí",
+    shortCode: "360",
+    accentHex: "#E11D48",
+  },
+  "com.spotify.tv.android": {
     name: "Spotify",
     category: "Âm nhạc",
-    version: "1.94.0",
-    sizeMb: 44.5,
-    isSystem: false,
-    isEnabled: true,
-    isRunning: false,
     shortCode: "SP",
     accentHex: "#16A34A",
   },
-  {
-    packageName: "org.xbmc.kodi",
+  "org.xbmc.kodi": {
     name: "Kodi Media Center",
     category: "Tiện ích",
-    version: "21.1",
-    sizeMb: 112.0,
-    isSystem: false,
-    isEnabled: true,
-    isRunning: false,
     shortCode: "KD",
     accentHex: "#0369A1",
   },
-  {
-    packageName: "org.videolan.vlc",
+  "org.videolan.vlc": {
     name: "VLC for Android TV",
     category: "Tiện ích",
-    version: "3.5.7",
-    sizeMb: 41.3,
-    isSystem: false,
-    isEnabled: true,
-    isRunning: false,
     shortCode: "VL",
     accentHex: "#D97706",
   },
-  {
-    packageName: "com.android.tv.settings",
+  "com.android.tv.settings": {
     name: "Cài đặt hệ thống",
     category: "Hệ thống",
-    version: "12.0",
-    sizeMb: 18.2,
-    isSystem: true,
-    isEnabled: true,
-    isRunning: false,
     shortCode: "CĐ",
     accentHex: "#475569",
   },
-  {
-    packageName: "com.google.android.tv.launcher",
+  "com.google.android.tv.launcher": {
     name: "Màn hình chính Google TV",
     category: "Hệ thống",
-    version: "5.4.1",
-    sizeMb: 34.0,
-    isSystem: true,
-    isEnabled: true,
-    isRunning: true,
     shortCode: "TV",
     accentHex: "#334155",
   },
-];
+};
 
-export const DEFAULT_DEVICES: TvDevice[] = [
-  {
-    id: "tv-living-room",
-    name: "Tivi Phòng Khách",
-    model: "Sony Bravia XR-55X90L",
-    brand: "Sony",
-    ip: "192.168.1.45",
-    port: 5555,
-    androidVersion: "Android TV 12",
-    resolution: "3840 × 2160 (4K 60Hz)",
-    ramTotalGb: 4.0,
-    ramUsedGb: 2.3,
-    storageTotalGb: 32.0,
-    storageUsedGb: 14.8,
-    isConnected: true,
-    connectionType: "studio",
-    isAsleep: false,
-    volume: 36,
-    muted: false,
-    currentAppPackage: "com.google.android.tv.launcher",
-    isPlaying: true,
-    currentChannel: 1,
-    searchQuery: "",
-    focusedIndex: 0,
-    lastCommandLabel: "Sẵn sàng nhận lệnh",
-  },
-  {
-    id: "tv-bedroom",
-    name: "Tivi Phòng Ngủ",
-    model: "Xiaomi TV A Pro 43",
-    brand: "Xiaomi",
-    ip: "192.168.1.68",
-    port: 5555,
-    androidVersion: "Google TV 11",
-    resolution: "3840 × 2160 (4K 60Hz)",
-    ramTotalGb: 2.0,
-    ramUsedGb: 1.4,
-    storageTotalGb: 16.0,
-    storageUsedGb: 9.2,
-    isConnected: true,
-    connectionType: "studio",
-    isAsleep: false,
-    volume: 24,
-    muted: false,
-    currentAppPackage: "com.google.android.youtube.tv",
-    isPlaying: true,
-    currentChannel: 3,
-    searchQuery: "Nhạc acoustic thư giãn",
-    focusedIndex: 0,
-    lastCommandLabel: "Đang phát YouTube TV",
-  },
-];
-
-export const DISCOVERABLE_LAN_TVS = [
-  {
-    name: "TCL Google TV 55C645",
-    brand: "TCL",
-    ip: "192.168.1.82",
-    port: 5555,
-    androidVersion: "Android TV 11",
-    resolution: "3840 × 2160 (4K 60Hz)",
-  },
-  {
-    name: "Mi Box S Gen 2",
-    brand: "Xiaomi",
-    ip: "192.168.1.91",
-    port: 5555,
-    androidVersion: "Google TV 11",
-    resolution: "3840 × 2160 (4K 60Hz)",
-  },
-  {
-    name: "Casper OLED 55UG6100",
-    brand: "Casper",
-    ip: "192.168.1.104",
-    port: 5555,
-    androidVersion: "Android TV 11",
-    resolution: "1920 × 1080 (Full HD)",
-  },
-];
-
-export const DEFAULT_FILES: TvFileItem[] = [
-  {
-    id: "file-1",
-    name: "SmartTube_Stable_23.6.apk",
-    path: "/sdcard/Download/SmartTube_Stable_23.6.apk",
-    sizeLabel: "24.8 MB",
-    kind: "apk",
-    addedAt: "Hôm nay, 09:15",
-  },
-  {
-    id: "file-2",
-    name: "VLC_TV_3.5.7_arm64.apk",
-    path: "/sdcard/Download/VLC_TV_3.5.7_arm64.apk",
-    sizeLabel: "41.3 MB",
-    kind: "apk",
-    addedAt: "Hôm qua, 20:40",
-  },
-  {
-    id: "file-3",
-    name: "anh_gia_dinh_da_lat.jpg",
-    path: "/sdcard/Pictures/anh_gia_dinh_da_lat.jpg",
-    sizeLabel: "3.4 MB",
-    kind: "media",
-    addedAt: "10/12/2026",
-  },
-];
+export function mapPackagesToTvApps(packages: string[]): TvApp[] {
+  const unique = Array.from(new Set(packages.map((p) => p.trim()).filter(Boolean)));
+  return unique.map((pkg) => {
+    const known = KNOWN_TV_APP_META[pkg];
+    if (known) {
+      return {
+        packageName: pkg,
+        name: known.name,
+        category: known.category,
+        version: "-",
+        sizeMb: 0,
+        isSystem: known.category === "Hệ thống",
+        isEnabled: true,
+        isRunning: false,
+        shortCode: known.shortCode,
+        accentHex: known.accentHex,
+      };
+    }
+    const parts = pkg.split(".");
+    const rawTail = parts[parts.length - 1] || pkg;
+    const prettyName = rawTail
+      .replace(/[_-]+/g, " ")
+      .replace(/\b\w/g, (c) => c.toUpperCase());
+    return {
+      packageName: pkg,
+      name: prettyName,
+      category: "Tiện ích",
+      version: "-",
+      sizeMb: 0,
+      isSystem: false,
+      isEnabled: true,
+      isRunning: false,
+      shortCode: prettyName.slice(0, 2).toUpperCase() || "TV",
+      accentHex: "#2563EB",
+    };
+  });
+}
 
 export const SAMPLE_VOICE_COMMANDS: string[] = [
   "Mở YouTube và tìm nhạc bolero",

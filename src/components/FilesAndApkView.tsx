@@ -1,8 +1,10 @@
 import React, { useRef, useState } from "react";
 import {
+  AlertCircle,
   CheckCircle2,
   FileArchive,
   FileImage,
+  Loader2,
   PackagePlus,
   Trash2,
   UploadCloud,
@@ -12,8 +14,13 @@ import { TvFileItem } from "../types/tv";
 interface FilesAndApkViewProps {
   deviceName: string;
   files: TvFileItem[];
-  onUploadFile: (file: File, installImmediately: boolean) => void;
-  onInstallExistingApk: (file: TvFileItem) => void;
+  onUploadFile: (
+    file: File,
+    installImmediately: boolean
+  ) => Promise<{ ok: boolean; message: string }>;
+  onInstallExistingApk: (
+    file: TvFileItem
+  ) => Promise<{ ok: boolean; message: string }>;
   onDeleteFile: (id: string) => void;
 }
 
@@ -26,20 +33,26 @@ export const FilesAndApkView: React.FC<FilesAndApkViewProps> = ({
 }) => {
   const [isDragging, setIsDragging] = useState(false);
   const [autoInstallApk, setAutoInstallApk] = useState(true);
-  const [recentNotice, setRecentNotice] = useState<string | null>(null);
+  const [isBusy, setIsBusy] = useState(false);
+  const [notice, setNotice] = useState<{
+    ok: boolean;
+    text: string;
+  } | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const handleSelectedFiles = (fileList: FileList | null) => {
+  const handleSelectedFiles = async (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
-    Array.from(fileList).forEach((file) => {
-      const isApk = file.name.toLowerCase().endsWith(".apk");
-      onUploadFile(file, isApk && autoInstallApk);
-      setRecentNotice(
-        isApk && autoInstallApk
-          ? `Đã gửi và cài đặt "${file.name}" lên ${deviceName}.`
-          : `Đã chuyển tệp "${file.name}" vào thư mục /sdcard/Download/ trên Tivi.`
-      );
-    });
+    setIsBusy(true);
+    setNotice(null);
+    try {
+      for (const file of Array.from(fileList)) {
+        const isApk = file.name.toLowerCase().endsWith(".apk");
+        const res = await onUploadFile(file, isApk && autoInstallApk);
+        setNotice({ ok: res.ok, text: res.message });
+      }
+    } finally {
+      setIsBusy(false);
+    }
   };
 
   return (
@@ -50,8 +63,8 @@ export const FilesAndApkView: React.FC<FilesAndApkViewProps> = ({
             Truyền tệp & Cài đặt APK từ xa
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            Kéo thả tệp APK, video, hình ảnh hoặc phụ đề từ máy tính sang{" "}
-            {deviceName} không cần USB
+            Chọn tệp APK, video, hình ảnh hoặc phụ đề để gửi trực tiếp sang{" "}
+            {deviceName}
           </p>
         </div>
 
@@ -76,7 +89,7 @@ export const FilesAndApkView: React.FC<FilesAndApkViewProps> = ({
         onDrop={(e) => {
           e.preventDefault();
           setIsDragging(false);
-          handleSelectedFiles(e.dataTransfer.files);
+          void handleSelectedFiles(e.dataTransfer.files);
         }}
         className={`border-2 border-dashed rounded-xl p-8 text-center transition-colors ${
           isDragging
@@ -84,9 +97,15 @@ export const FilesAndApkView: React.FC<FilesAndApkViewProps> = ({
             : "border-slate-200 bg-slate-50/60 hover:border-slate-300"
         }`}
       >
-        <UploadCloud className="w-9 h-9 text-slate-400 mx-auto mb-3" />
+        {isBusy ? (
+          <Loader2 className="w-9 h-9 text-blue-600 mx-auto mb-3 animate-spin" />
+        ) : (
+          <UploadCloud className="w-9 h-9 text-slate-400 mx-auto mb-3" />
+        )}
         <p className="text-sm font-medium text-slate-900">
-          Kéo thả tệp .apk hoặc đa phương tiện vào đây
+          {isBusy
+            ? "Đang truyền và xử lý tệp sang Tivi..."
+            : "Kéo thả tệp .apk hoặc đa phương tiện vào đây"}
         </p>
         <p className="text-xs text-slate-500 mt-1">
           Hỗ trợ cài đặt trực tiếp tệp Android TV APK, video MP4/MKV, hình ảnh
@@ -100,24 +119,35 @@ export const FilesAndApkView: React.FC<FilesAndApkViewProps> = ({
           accept=".apk,.mp4,.mkv,.jpg,.jpeg,.png,.srt,.zip"
           className="hidden"
           onChange={(e) => {
-            handleSelectedFiles(e.target.files);
+            void handleSelectedFiles(e.target.files);
             e.target.value = "";
           }}
         />
 
         <button
           type="button"
+          disabled={isBusy}
           onClick={() => fileInputRef.current?.click()}
-          className="mt-4 px-4 py-2 text-xs font-medium bg-slate-900 hover:bg-slate-800 text-white rounded-lg transition-colors cursor-pointer"
+          className="mt-4 px-4 py-2 text-xs font-medium bg-slate-900 hover:bg-slate-800 text-white rounded-lg transition-colors cursor-pointer disabled:opacity-50"
         >
           Chọn tệp từ thiết bị của bạn
         </button>
       </div>
 
-      {recentNotice && (
-        <div className="flex items-center gap-2.5 text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg px-3.5 py-2.5">
-          <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-          <span>{recentNotice}</span>
+      {notice && (
+        <div
+          className={`flex items-center gap-2.5 text-xs border rounded-lg px-3.5 py-2.5 ${
+            notice.ok
+              ? "text-emerald-800 bg-emerald-50 border-emerald-200"
+              : "text-red-800 bg-red-50 border-red-200"
+          }`}
+        >
+          {notice.ok ? (
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+          ) : (
+            <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
+          )}
+          <span>{notice.text}</span>
         </div>
       )}
 
@@ -125,7 +155,7 @@ export const FilesAndApkView: React.FC<FilesAndApkViewProps> = ({
       <div className="space-y-3">
         <div className="flex items-center justify-between">
           <h3 className="text-sm font-semibold text-slate-900">
-            Tệp trên bộ nhớ Tivi ({files.length})
+            Tệp đã gửi trong phiên ({files.length})
           </h3>
           <span className="text-xs font-mono text-slate-500">
             /sdcard/Download/
@@ -134,7 +164,7 @@ export const FilesAndApkView: React.FC<FilesAndApkViewProps> = ({
 
         {files.length === 0 ? (
           <div className="py-10 text-center border border-slate-200 rounded-xl text-xs text-slate-500">
-            Chưa có tệp nào trong thư mục tải xuống của Tivi.
+            Chưa có tệp nào được gửi tới Tivi.
           </div>
         ) : (
           <div className="overflow-x-auto border border-slate-200 rounded-xl">
@@ -177,13 +207,14 @@ export const FilesAndApkView: React.FC<FilesAndApkViewProps> = ({
                         {item.kind === "apk" && (
                           <button
                             type="button"
-                            onClick={() => {
-                              onInstallExistingApk(item);
-                              setRecentNotice(
-                                `Đang cài đặt "${item.name}" lên ${deviceName}...`
-                              );
+                            disabled={isBusy}
+                            onClick={async () => {
+                              setIsBusy(true);
+                              const res = await onInstallExistingApk(item);
+                              setNotice({ ok: res.ok, text: res.message });
+                              setIsBusy(false);
                             }}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-blue-700 hover:bg-blue-50 rounded-md transition-colors cursor-pointer"
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-blue-700 hover:bg-blue-50 rounded-md transition-colors cursor-pointer disabled:opacity-40"
                           >
                             <PackagePlus className="w-3.5 h-3.5" />
                             <span>Cài đặt</span>
